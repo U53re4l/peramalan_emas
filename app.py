@@ -2,7 +2,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import altair as alt
 import streamlit as st
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.stattools import acf, adfuller, pacf
+from statsmodels.stats.diagnostic import acorr_ljungbox
 
 PHI = 0.937831      # koefisien AR1 (sel O6 di Excel)
 THETA = -0.905842   # koefisien MA1 (sel O7 di Excel)
@@ -74,58 +78,155 @@ def angka(x, d=2):
     return f"{x:,.{d}f}".replace(",", "#").replace(".", ",").replace("#", ".")
 
 
-st.set_page_config(page_title="Peramalan Harga Emas Jakarta", page_icon="🪙", layout="wide")
-st.title("Peramalan Harga Emas Jakarta")
-st.caption("Metode ARIMA(1,1,1) · φ₁ = 0,937831 · θ₁ = -0,905842")
+SUMBER = ""   # ISI: nama/link sumber data harga emasmu
 
-file = st.sidebar.file_uploader("Unggah file Excel dataset", type=["xlsx"])
+st.set_page_config(page_title="Peramalan Harga Emas Jakarta", page_icon="🪙", layout="wide")
+
+
+@st.cache_data
+def estimasi(y):
+    return tuple(float(v) for v in ARIMA(np.array(y), order=(1, 1, 1)).fit().params[:2])
+
+
+def rp(x):
+    return "Rp" + angka(x, 0)
+
+
+def garis(df, judul="Harga (Rp)"):
+    d = df.assign(t=range(1, len(df) + 1)).melt(["t", "Periode"], var_name="Seri", value_name="Nilai").dropna()
+    st.altair_chart(alt.Chart(d).mark_line().encode(
+        x=alt.X("t:Q", title="Periode ke-"), y=alt.Y("Nilai:Q", title=judul, scale=alt.Scale(zero=False)),
+        color="Seri:N", tooltip=["Periode", "Seri", alt.Tooltip("Nilai:Q", format=",.0f")]
+    ).interactive(), width="stretch")
+
+
+def tabel(df, d=2):
+    f = {k: (lambda x, d=d: angka(x, d)) for k in df.select_dtypes("number").columns}
+    st.dataframe(df.style.format(f, na_rep="-"), hide_index=True, width="stretch")
+
+
+menu = st.sidebar.radio("Navigasi", ["Overview", "Eksplorasi Data", "Stasioneritas", "Model ARIMA",
+                                     "Evaluasi Model", "Peramalan", "Unduh Hasil"])
+file = st.sidebar.file_uploader("Unggah Excel (opsional)", type=["xlsx"])
 h = st.sidebar.slider("Jumlah periode ramalan", 1, 20, 10)
-if file is None:                                     # pakai data bawaan
+PHI = st.sidebar.number_input("φ₁ (AR)", -1.0, 1.0, PHI, 0.01, format="%.6f")
+THETA = st.sidebar.number_input("θ₁ (MA)", -1.0, 1.0, THETA, 0.01, format="%.6f")
+if file is None:
     bawaan = Path(__file__).parent / "data.xlsx"
     file = bawaan if bawaan.exists() else None
 if file is None:
-    st.info("Unggah file Excel di panel samping untuk mulai.")
+    st.info("Unggah file Excel di panel samping.")
     st.stop()
-
 try:
     data = baca_data(file)
-    if len(data) < 3:
-        raise ValueError("Data minimal 3 baris.")
+    if len(data) < 30:
+        raise ValueError("Data minimal 30 baris.")
     hasil = hitung_arima(data)
     prediksi = ramal(hasil, h)
-except Exception as e:
-    st.error(f"File tidak bisa diproses: {e}")
+except Exception as ex:
+    st.error(f"File tidak bisa diproses: {ex}")
     st.stop()
 
+y, n = data["Y"], len(data)
+dy = y.diff()
 e = hasil["Error"].dropna()
-mse = (e ** 2).mean()
-kolom = st.columns(4)
-kolom[0].metric("MAE", "Rp" + angka(e.abs().mean()))
-kolom[1].metric("MSE", angka(mse))
-kolom[2].metric("RMSE", "Rp" + angka(np.sqrt(mse)))
-kolom[3].metric("MAPE", angka(hasil["APE"].mean(), 4) + "%")
-st.caption(f"{len(hasil)} data aktual, {len(e)} error dihitung (data pertama tidak punya selisih).")
+mae, mse, mape = e.abs().mean(), (e ** 2).mean(), hasil["APE"].mean()
+st.title("Peramalan Harga Emas Jakarta")
+st.subheader(menu)
 
-tab1, tab2, tab3, tab4 = st.tabs(["Grafik", "Ramalan", "Perhitungan", "Rumus"])
-with tab1:
-    n = len(hasil)
-    grafik = pd.DataFrame({
-        "Aktual": list(hasil["Y"]) + [np.nan] * h,
-        "Fitted": list(hasil["Fitted"]) + [np.nan] * h,
-        "Ramalan": [np.nan] * n + list(prediksi["Prediksi"]),
-    }, index=pd.RangeIndex(1, n + h + 1, name="t"))
-    st.line_chart(grafik, color=["#8a6d1d", "#4c8bb8", "#d1495b"])
-with tab2:
-    st.dataframe(prediksi.style.format({"Perubahan": angka, "Prediksi": angka}),
-                 hide_index=True, width="stretch")
-with tab3:
-    format_kolom = {k: angka for k in ["Y", "dY", "Prediksi_dY", "Fitted", "Error", "Abs_Error"]}
-    format_kolom["APE"] = lambda x: angka(x, 4) + "%"
-    st.dataframe(hasil.style.format(format_kolom, na_rep="-"), hide_index=True, width="stretch")
-    st.download_button("Unduh hasil (CSV)", hasil.to_csv(index=False, sep=";", decimal=","),
-                       "hasil_arima.csv", "text/csv")
-with tab4:
+if menu == "Overview":
+    c = st.columns(4)
+    c[0].metric("Harga terakhir", rp(y.iloc[-1]), f"{(y.iloc[-1] / y.iloc[-2] - 1) * 100:.2f}%")
+    c[1].metric("Jumlah data", n)
+    c[2].metric("Harga tertinggi", rp(y.max()))
+    c[2].caption(data.Periode[y.idxmax()])
+    c[3].metric("Harga terendah", rp(y.min()))
+    c[3].caption(data.Periode[y.idxmin()])
+    st.write(f"Data {data.Periode.iloc[0]} sampai {data.Periode.iloc[-1]}. "
+             f"Sumber: {SUMBER or 'belum diisi'}.")
+    garis(data.rename(columns={"Y": "Aktual"}))
+
+elif menu == "Eksplorasi Data":
+    q1, q3 = dy.quantile([0.25, 0.75])
+    batas = 1.5 * (q3 - q1)
+    luar = (dy < q1 - batas) | (dy > q3 + batas)
+    c = st.columns(3)
+    c[0].metric("Data kosong (setelah dibaca)", int(y.isna().sum()))
+    c[1].metric("Periode ganda", int(data.Periode.duplicated().sum()))
+    c[2].metric("Lonjakan outlier (IQR)", int(luar.sum()))
+    st.caption("Baris tanpa harga dibuang. Outlier dinilai dari selisih harga dan tidak dihapus.")
+    st.write("**Statistik harga**")
+    tabel(y.describe().rename_axis("Statistik").reset_index(name="Nilai"))
+    st.write("**Daftar outlier**")
+    tabel(data[luar].assign(Selisih=dy[luar]), 0)
+    st.write("**Cek musiman: rata-rata selisih harga per bulan**")
+    bln = dy.groupby(data.Periode.str.split("_").str[0]).mean().reindex(BULAN).dropna()
+    st.altair_chart(alt.Chart(bln.rename_axis("Bulan").reset_index(name="Selisih")).mark_bar().encode(
+        x=alt.X("Bulan:N", sort=BULAN), y="Selisih:Q"), width="stretch")
+    st.write("**Data lengkap**")
+    tabel(data, 0)
+
+elif menu == "Stasioneritas":
+    hasil_adf = []
+    for nama, s in [("Harga asli", y), ("Selisih 1 kali", dy.dropna())]:
+        stat, p = adfuller(s)[:2]
+        hasil_adf.append((nama, stat, p, "Stasioner" if p < 0.05 else "Belum stasioner (5%)"))
+    tabel(pd.DataFrame(hasil_adf, columns=["Data", "ADF", "p-value", "Kesimpulan"]), 4)
+    st.write("**Grafik selisih harga**")
+    garis(data[["Periode"]].assign(Selisih=dy), "Selisih (Rp)")
+    for kolom, nama, fungsi in zip(st.columns(2), ["ACF", "PACF"], [acf, pacf]):
+        kolom.write(f"**{nama} selisih harga**")
+        kolom.bar_chart(pd.DataFrame({nama: fungsi(dy.dropna(), nlags=20)[1:]}, index=range(1, 21)))
+
+elif menu == "Model ARIMA":
+    st.write(f"ARIMA(1,1,1) dengan φ₁ = {PHI:.6f} dan θ₁ = {THETA:.6f}")
     st.latex(r"\Delta Y_t = Y_t - Y_{t-1}")
     st.latex(r"\Delta\hat{Y}_t = \phi_1 \Delta Y_{t-1} + \theta_1 e_{t-1}")
     st.latex(r"\hat{Y}_t = Y_{t-1} + \Delta\hat{Y}_t \qquad e_t = Y_t - \hat{Y}_t")
-    st.write("Ramalan periode ke-2 dan seterusnya: perubahan sebelumnya dikali φ₁.")
+    tabel(hasil)
+
+elif menu == "Evaluasi Model":
+    st.write("**Akurasi seluruh data (sama dengan Excel)**")
+    c = st.columns(3)
+    c[0].metric("MAE", rp(mae))
+    c[1].metric("RMSE", rp(np.sqrt(mse)))
+    c[2].metric("MAPE", angka(mape, 4) + "%")
+    st.caption(f"MSE {angka(mse)}. Dihitung dari {len(e)} selisih aktual dan tebakan.")
+    st.write("**Uji data baru: latih 80%, uji 20%**")
+    jendela = st.slider("Jendela Moving Average", 2, 12, 3)
+    k = int(n * 0.8)
+    a, b = estimasi(tuple(y[:k]))
+    utama = PHI, THETA
+    PHI, THETA = a, b
+    fit = hitung_arima(data)["Fitted"]
+    PHI, THETA = utama
+    metode = {"ARIMA(1,1,1)": fit, "Naive": y.shift(1),
+              f"Moving Average {jendela}": y.rolling(jendela).mean().shift(1)}
+    skor = []
+    for nama, f in metode.items():
+        er = (y - f)[k:]
+        skor.append((nama, er.abs().mean(), np.sqrt((er ** 2).mean()), (er.abs() / y[k:]).mean() * 100))
+    skor = pd.DataFrame(skor, columns=["Metode", "MAE", "RMSE", "MAPE (%)"])
+    st.caption(f"Latih {k} data, uji {n - k} data. ARIMA latih: φ₁ = {a:.6f}, θ₁ = {b:.6f}.")
+    tabel(skor, 3)
+    st.success("MAPE uji terkecil: " + skor.loc[skor["MAPE (%)"].idxmin(), "Metode"])
+    garis(pd.DataFrame({"Periode": data.Periode, "Aktual": y, **metode}).iloc[k:])
+    st.write("**Uji sisa error (Ljung-Box)**")
+    lb = acorr_ljungbox(e, lags=[5, 10, 20]).rename_axis("Lag").reset_index()
+    tabel(lb, 4)
+    st.caption("p-value di bawah 0,05 berarti error masih berpola.")
+
+elif menu == "Peramalan":
+    tabel(prediksi)
+    semua = pd.DataFrame({
+        "Periode": list(data.Periode) + list(prediksi.Periode),
+        "Aktual": list(y) + [np.nan] * h,
+        "Fitted": list(hasil.Fitted) + [np.nan] * h,
+        "Ramalan": [np.nan] * n + list(prediksi.Prediksi)})
+    awal = st.slider("Tampilkan berapa data terakhir", 20, n, min(60, n))
+    garis(semua.iloc[n - awal:])
+
+else:
+    for judul, df, nama in [("Unduh perhitungan", hasil, "perhitungan.csv"),
+                            ("Unduh ramalan", prediksi, "ramalan.csv")]:
+        st.download_button(judul, df.to_csv(index=False, sep=";", decimal=","), nama, "text/csv")
