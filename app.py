@@ -78,7 +78,7 @@ def angka(x, d=2):
     return f"{x:,.{d}f}".replace(",", "#").replace(".", ",").replace("#", ".")
 
 
-SUMBER = ""   # ISI: nama/link sumber data harga emasmu
+SUMBER = "Badan Pusat Statistik/https://www.bps.go.id/id/statistics-table/2/MjQxMyMy/perkembangan-harga-rata-rata-emas-di-pasaran-jakarta--rupiah-.html"
 
 st.set_page_config(page_title="Peramalan Harga Emas Jakarta", page_icon="🪙", layout="wide")
 
